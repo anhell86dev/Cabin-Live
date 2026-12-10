@@ -1,0 +1,6 @@
+{
+  "name": "Traslados Privados — Cabin Live",
+  "description": "Pantalla interactiva para pasajeros con sincronización en vivo de viaje, mapa estilo Waze, ubicación GPS del conductor y control de música con Spotify.",
+  "requestFramePermissions": ["geolocation"],
+  "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
+}
