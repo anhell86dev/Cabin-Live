@@ -65,6 +65,27 @@ export interface GeocodePlace {
   lng: number;
 }
 
+export interface SpotifyTrack {
+  id: string;
+  uri: string;
+  name: string;
+  artists: string;
+  album: string;
+  albumArt: string | null;
+  durationMs: number;
+}
+
+export interface SpotifyPlaybackState {
+  connected: boolean;
+  isPlaying: boolean;
+  hasActiveDevice: boolean;
+  deviceName: string | null;
+  title: string | null;
+  artist: string | null;
+  albumArt: string | null;
+  trackUri: string | null;
+}
+
 export type WsClientMessage =
   | { type: 'gps:update'; gps: Omit<GpsPosition, 'updatedAt'> }
   | {

@@ -1,14 +1,16 @@
-import { useEffect, useMemo, useState } from 'react';
+import { useCallback, useEffect, useMemo, useState } from 'react';
 import {
   Clock,
   ExternalLink,
-  ListMusic,
-  QrCode,
+  Loader2,
+  Pause,
+  Play,
+  Search,
   Snowflake,
   Usb,
   X,
 } from 'lucide-react';
-import type { TripState } from '../types';
+import type { SpotifyPlaybackState, TripState } from '../types';
 import {
   CarEmblemSvg,
   SpotifyLogoSvg,
@@ -18,6 +20,7 @@ import {
 } from './BrandArtwork';
 import { LiveNavigationMap } from './LiveNavigationMap';
 import { QrCodeBox } from './QrCodeBox';
+import { SpotifySearchModal } from './SpotifySearchModal';
 
 interface PassengerDisplayProps {
   trip: TripState;
@@ -49,7 +52,13 @@ function buildWhatsAppUrl(phone: string, driverName: string): string {
 export function PassengerDisplay({ trip, onOpenDriverMode }: PassengerDisplayProps) {
   const [clockText, setClockText] = useState<string>('');
   const [jamModalOpen, setJamModalOpen] = useState(false);
+  const [searchModalOpen, setSearchModalOpen] = useState(false);
   const [suvImgFailed, setSuvImgFailed] = useState(false);
+
+  const [spotifyConnected, setSpotifyConnected] = useState(false);
+  const [playback, setPlayback] = useState<SpotifyPlaybackState | null>(null);
+  const [playbackBusy, setPlaybackBusy] = useState<'play' | 'pause' | null>(null);
+  const [playbackNotice, setPlaybackNotice] = useState<string | null>(null);
 
   useEffect(() => {
     const updateClock = () => {
@@ -66,6 +75,68 @@ export function PassengerDisplay({ trip, onOpenDriverMode }: PassengerDisplayPro
     return () => window.clearInterval(id);
   }, []);
 
+  const refreshSpotifyState = useCallback(async () => {
+    try {
+      const qs = trip.roomId ? `?room=${encodeURIComponent(trip.roomId)}` : '';
+      const resp = await fetch(`/api/spotify/now-playing${qs}`, { credentials: 'include' });
+      if (resp.status === 401) {
+        setSpotifyConnected(false);
+        setPlayback(null);
+        return;
+      }
+      if (!resp.ok) return;
+      const data = (await resp.json()) as SpotifyPlaybackState;
+      setSpotifyConnected(Boolean(data.connected));
+      setPlayback(data.connected ? data : null);
+    } catch {
+      // Ignore transient network errors while polling
+    }
+  }, [trip.roomId]);
+
+  useEffect(() => {
+    void refreshSpotifyState();
+    const id = window.setInterval(() => {
+      void refreshSpotifyState();
+    }, 5_000);
+    return () => window.clearInterval(id);
+  }, [refreshSpotifyState]);
+
+  const handlePlaybackCommand = async (command: 'play' | 'pause') => {
+    setPlaybackNotice(null);
+    if (!spotifyConnected) {
+      setSearchModalOpen(true);
+      return;
+    }
+
+    setPlaybackBusy(command);
+    try {
+      const resp = await fetch(`/api/spotify/${command}`, {
+        method: 'POST',
+        credentials: 'include',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify(trip.roomId ? { room: trip.roomId } : {}),
+      });
+      const data = (await resp.json()) as { ok?: boolean; error?: string };
+      if (!resp.ok) {
+        if (resp.status === 401) {
+          setSpotifyConnected(false);
+          setSearchModalOpen(true);
+        }
+        throw new Error(data.error || 'No se pudo controlar Spotify');
+      }
+      setPlayback((prev) => (prev ? { ...prev, isPlaying: command === 'play' } : prev));
+      window.setTimeout(() => {
+        void refreshSpotifyState();
+      }, 600);
+    } catch (err) {
+      const msg = err instanceof Error ? err.message : 'Error de Spotify';
+      setPlaybackNotice(msg);
+      window.setTimeout(() => setPlaybackNotice(null), 5000);
+    } finally {
+      setPlaybackBusy(null);
+    }
+  };
+
   const whatsappUrl = useMemo(
     () => buildWhatsAppUrl(trip.driverPhone, trip.driverName),
     [trip.driverPhone, trip.driverName],
@@ -73,6 +144,18 @@ export function PassengerDisplay({ trip, onOpenDriverMode }: PassengerDisplayPro
 
   const activeJamUrl = trip.spotifyJamUrl?.trim() || '';
   const hasJam = Boolean(activeJamUrl);
+
+  const displayedTitle =
+    playback?.title || trip.nowPlaying?.title || trip.spotifyJamTitle || 'Spotify a bordo';
+  const displayedSubtitle = playback?.artist
+    ? playback.deviceName
+      ? `${playback.artist} · ${playback.deviceName}`
+      : playback.artist
+    : trip.nowPlaying
+      ? `${trip.nowPlaying.artist} · ${trip.spotifyJamTitle || 'Spotify en vivo'}`
+      : spotifyConnected
+        ? 'Busca una canción o presiona Play'
+        : 'Conecta Spotify para reproducir o buscar canciones';
 
   return (
     <div className="min-h-screen bg-[#05070A] text-slate-100 flex flex-col justify-between">
@@ -241,26 +324,39 @@ export function PassengerDisplay({ trip, onOpenDriverMode }: PassengerDisplayPro
       {/* 3. Bottom Infotainment Dock: Spotify Jam Controls (#1DB954) + Waze Trip Summary (#33CCFF) */}
       <footer className="bg-[#080C12] border-t border-white/10">
         <div className="max-w-[1440px] mx-auto px-5 lg:px-8 py-3 flex flex-col lg:flex-row items-center justify-between gap-4">
-          {/* Left: Spotify Jam Controls — Official #1DB954 */}
+          {/* Left: Spotify Playback Controls (Play, Pause, Search) — Official #1DB954 */}
           <div className="flex flex-wrap items-center justify-between lg:justify-start gap-4 w-full lg:w-auto">
             <div className="flex items-center gap-3.5 min-w-0">
-              <div className="w-12 h-12 rounded-xl bg-[#1DB954]/15 border border-[#1DB954]/40 flex items-center justify-center shrink-0">
-                <SpotifyLogoSvg className="w-7 h-7" />
-              </div>
+              {playback?.albumArt ? (
+                <img
+                  src={playback.albumArt}
+                  alt={displayedTitle}
+                  referrerPolicy="no-referrer"
+                  className="w-12 h-12 rounded-xl object-cover border border-[#1DB954]/45 shrink-0"
+                />
+              ) : (
+                <div className="w-12 h-12 rounded-xl bg-[#1DB954]/15 border border-[#1DB954]/40 flex items-center justify-center shrink-0">
+                  <SpotifyLogoSvg className="w-7 h-7" />
+                </div>
+              )}
 
-              <div className="min-w-0 max-w-[260px] sm:max-w-[320px]">
+              <div className="min-w-0 max-w-[230px] sm:max-w-[290px]">
                 <span className="block text-[10px] font-bold tracking-wider text-[#1DB954]">
-                  {trip.nowPlaying ? 'SONANDO EN SPOTIFY' : 'SPOTIFY JAM · MÚSICA A BORDO'}
+                  {playback?.isPlaying
+                    ? 'REPRODUCIENDO EN SPOTIFY'
+                    : playback?.title
+                      ? 'EN PAUSA · SPOTIFY'
+                      : trip.nowPlaying
+                        ? 'SONANDO EN SPOTIFY'
+                        : 'SPOTIFY · MÚSICA A BORDO'}
                 </span>
-                <p className="text-sm font-semibold text-white truncate">
-                  {trip.nowPlaying?.title || trip.spotifyJamTitle || 'Spotify Jam a bordo'}
-                </p>
+                <p className="text-sm font-semibold text-white truncate">{displayedTitle}</p>
                 <p className="text-xs text-slate-400 truncate">
-                  {trip.nowPlaying
-                    ? `${trip.nowPlaying.artist} · ${trip.spotifyJamTitle || 'Jam en vivo'}`
-                    : hasJam
-                      ? 'Cambia o agrega canciones desde el Jam'
-                      : 'Esperando enlace de Spotify Jam'}
+                  {playbackNotice ? (
+                    <span className="text-amber-300">{playbackNotice}</span>
+                  ) : (
+                    displayedSubtitle
+                  )}
                 </p>
               </div>
             </div>
@@ -268,25 +364,51 @@ export function PassengerDisplay({ trip, onOpenDriverMode }: PassengerDisplayPro
             <div className="flex items-center gap-2 shrink-0">
               <button
                 type="button"
-                onClick={() => setJamModalOpen(true)}
-                className="inline-flex items-center gap-2 px-4 min-h-[44px] rounded-xl bg-[#1DB954]/10 hover:bg-[#1DB954]/20 border border-[#1DB954]/40 text-xs font-semibold text-[#1DB954] whitespace-nowrap cursor-pointer"
+                onClick={() => handlePlaybackCommand('play')}
+                disabled={playbackBusy !== null}
+                aria-label="Reproducir en Spotify"
+                title="Reproducir"
+                className={`inline-flex items-center justify-center w-11 h-11 rounded-xl border transition-colors disabled:opacity-50 cursor-pointer ${
+                  playback?.isPlaying
+                    ? 'bg-[#1DB954] border-[#1DB954] text-[#05070A]'
+                    : 'bg-[#1DB954]/15 hover:bg-[#1DB954] border-[#1DB954]/50 text-[#1DB954] hover:text-[#05070A]'
+                }`}
               >
-                <QrCode className="w-4 h-4" />
-                <span>Código QR Jam</span>
+                {playbackBusy === 'play' ? (
+                  <Loader2 className="w-5 h-5 animate-spin" />
+                ) : (
+                  <Play className="w-5 h-5 fill-current" />
+                )}
               </button>
 
-              {hasJam && (
-                <a
-                  href={activeJamUrl}
-                  target="_blank"
-                  rel="noopener noreferrer"
-                  className="inline-flex items-center gap-2 px-4 min-h-[44px] rounded-xl bg-[#1DB954] hover:bg-[#1ed760] text-[#05070A] text-xs font-bold whitespace-nowrap"
-                >
-                  <ListMusic className="w-4 h-4" />
-                  <span>Cambiar o agregar canciones</span>
-                  <ExternalLink className="w-3.5 h-3.5" />
-                </a>
-              )}
+              <button
+                type="button"
+                onClick={() => handlePlaybackCommand('pause')}
+                disabled={playbackBusy !== null}
+                aria-label="Pausar Spotify"
+                title="Pausar"
+                className={`inline-flex items-center justify-center w-11 h-11 rounded-xl border transition-colors disabled:opacity-50 cursor-pointer ${
+                  spotifyConnected && playback && !playback.isPlaying
+                    ? 'bg-[#1DB954] border-[#1DB954] text-[#05070A]'
+                    : 'bg-[#1DB954]/10 hover:bg-[#1DB954]/25 border-[#1DB954]/45 text-[#1DB954]'
+                }`}
+              >
+                {playbackBusy === 'pause' ? (
+                  <Loader2 className="w-5 h-5 animate-spin" />
+                ) : (
+                  <Pause className="w-5 h-5 fill-current" />
+                )}
+              </button>
+
+              <button
+                type="button"
+                onClick={() => setSearchModalOpen(true)}
+                aria-label="Buscar canciones en Spotify"
+                className="inline-flex items-center gap-2 px-4 min-h-[44px] rounded-xl bg-[#1DB954] hover:bg-[#1ed760] text-[#05070A] text-xs font-bold whitespace-nowrap transition-colors cursor-pointer"
+              >
+                <Search className="w-4 h-4 shrink-0" />
+                <span>Buscar canción</span>
+              </button>
             </div>
           </div>
 
@@ -374,6 +496,23 @@ export function PassengerDisplay({ trip, onOpenDriverMode }: PassengerDisplayPro
           </div>
         </div>
       )}
+
+      {/* Spotify Song Search & Playback Modal — Official #1DB954 */}
+      <SpotifySearchModal
+        open={searchModalOpen}
+        roomId={trip.roomId}
+        connected={spotifyConnected}
+        onClose={() => setSearchModalOpen(false)}
+        onConnectedChange={(next) => {
+          setSpotifyConnected(next);
+          if (next) void refreshSpotifyState();
+        }}
+        onPlaybackAction={() => {
+          window.setTimeout(() => {
+            void refreshSpotifyState();
+          }, 600);
+        }}
+      />
     </div>
   );
 }

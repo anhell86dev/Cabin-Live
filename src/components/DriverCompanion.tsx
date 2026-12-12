@@ -21,6 +21,7 @@ import type {
 } from '../types';
 import { SpotifyLogoSvg, WazeLogoSvg, WhatsAppLogoSvg } from './BrandArtwork';
 import { QrCodeBox } from './QrCodeBox';
+import { SpotifyConnectButton } from './SpotifyConnectButton';
 
 interface DriverCompanionProps {
   trip: TripState;
@@ -69,6 +70,27 @@ export function DriverCompanion({
   const watchIdRef = useRef<number | null>(null);
 
   const [copiedField, setCopiedField] = useState<string | null>(null);
+  const [spotifyConnected, setSpotifyConnected] = useState(false);
+
+  useEffect(() => {
+    let active = true;
+    const checkStatus = async () => {
+      try {
+        const qs = trip.roomId ? `?room=${encodeURIComponent(trip.roomId)}` : '';
+        const resp = await fetch(`/api/auth/status${qs}`, { credentials: 'include' });
+        if (resp.ok && active) {
+          const data = (await resp.json()) as { connected?: boolean };
+          setSpotifyConnected(Boolean(data.connected));
+        }
+      } catch {
+        // Ignore transient status error
+      }
+    };
+    void checkStatus();
+    return () => {
+      active = false;
+    };
+  }, [trip.roomId]);
 
   useEffect(() => {
     setPassengerInput(trip.passengerName);
@@ -540,12 +562,24 @@ export function DriverCompanion({
             <div className="flex items-center gap-2.5">
               <SpotifyLogoSvg className="w-6 h-6 shrink-0" />
               <h2 className="font-display text-lg font-bold text-[#1DB954]">
-                Spotify Jam del Viaje
+                Spotify y Jam del Viaje
               </h2>
             </div>
 
+            <div className="p-3.5 rounded-xl bg-[#1DB954]/[0.07] border border-[#1DB954]/30 space-y-2.5">
+              <p className="text-xs text-slate-200 leading-relaxed">
+                Conecta tu cuenta de <strong>Spotify</strong> para habilitar los botones de <strong>Play, Pausa y Buscar canción</strong> en la barra inferior de la tablet.
+              </p>
+              <SpotifyConnectButton
+                roomId={trip.roomId}
+                driverKey={driverKey}
+                connected={spotifyConnected}
+                onStatusChange={setSpotifyConnected}
+              />
+            </div>
+
             <p className="text-xs text-slate-300 leading-relaxed">
-              Inicia un <strong>Jam</strong> en la app de Spotify de tu teléfono, copia el enlace de invitación y pégalo aquí. Se actualizará al instante en el código QR de la pantalla.
+              Opcional: pega tu enlace de <strong>Spotify Jam</strong> para actualizar también el código QR izquierdo de la pantalla.
             </p>
 
             <form onSubmit={handleSaveJam} className="space-y-3">

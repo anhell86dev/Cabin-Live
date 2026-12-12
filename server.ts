@@ -1,9 +1,23 @@
 import 'dotenv/config';
+import crypto from 'node:crypto';
 import http from 'node:http';
 import path from 'node:path';
+import cookieParser from 'cookie-parser';
 import express from 'express';
 import { createServer as createViteServer } from 'vite';
 import { WebSocketServer, WebSocket } from 'ws';
+import {
+  SESSION_COOKIE_NAME,
+  STATE_COOKIE_NAME,
+  consumeOAuthState,
+  createOAuthState,
+  deleteSpotifySession,
+  getRedirectUri,
+  getSpotifySession,
+  isAllowedRequestOrigin,
+  renderOAuthCallbackHtml,
+  saveSpotifySession,
+} from './server/oauthHelpers.ts';
 import {
   createRoom,
   getRoom,
@@ -14,6 +28,7 @@ import {
 import type {
   GeocodePlace,
   RouteStep,
+  SpotifyTrack,
   TripStatus,
   WsClientMessage,
   WsServerMessage,
@@ -22,6 +37,7 @@ import type {
 const app = express();
 app.set('trust proxy', 1);
 app.use(express.json({ limit: '100kb' }));
+app.use(cookieParser());
 
 function isSafeHttpUrl(raw: string): boolean {
   try {
@@ -673,6 +689,525 @@ app.get('/api/route', async (req, res) => {
   } catch (err) {
     console.error('OSRM route error:', err);
     res.status(500).json({ error: 'Error calculando ruta' });
+  }
+});
+
+// ---------------------------------------------------------------------------
+// 1b. Spotify OAuth 2.0 (PKCE + Browser-Bound CSRF) & Playback / Search Proxy
+// ---------------------------------------------------------------------------
+
+const SPOTIFY_AUTHORIZE_URL = 'https://accounts.spotify.com/authorize';
+const SPOTIFY_TOKEN_URL = 'https://accounts.spotify.com/api/token';
+const SPOTIFY_API_BASE = 'https://api.spotify.com/v1';
+const SPOTIFY_SCOPES =
+  'user-read-playback-state user-modify-playback-state user-read-currently-playing';
+
+const BASE_COOKIE_OPTIONS = {
+  httpOnly: true,
+  secure: true,
+  sameSite: 'none' as const,
+  path: '/',
+};
+
+const STATE_COOKIE_BASE = {
+  httpOnly: true,
+  secure: true,
+  sameSite: 'none' as const,
+  path: '/auth/callback',
+};
+
+function getForwardedHost(req: express.Request): string | undefined {
+  return typeof req.headers['x-forwarded-host'] === 'string'
+    ? req.headers['x-forwarded-host']
+    : req.headers.host;
+}
+
+function getRoomIdParam(req: express.Request): string | undefined {
+  const fromQuery = typeof req.query['room'] === 'string' ? req.query['room'].trim() : '';
+  const body = req.body as Record<string, unknown> | undefined;
+  const fromBody = typeof body?.['room'] === 'string' ? body['room'].trim() : '';
+  const raw = fromQuery || fromBody;
+  return raw && /^TP-[A-Z0-9]{4,12}$/i.test(raw) ? raw.toUpperCase() : undefined;
+}
+
+async function getValidSpotifyAccessToken(req: express.Request): Promise<string | null> {
+  const sid = req.cookies?.[SESSION_COOKIE_NAME] as string | undefined;
+  const roomId = getRoomIdParam(req);
+  const found = getSpotifySession(sid, roomId);
+  if (!found) return null;
+
+  if (found.session.tokenExpiresAt > Date.now()) {
+    return found.session.accessToken;
+  }
+
+  if (!found.session.refreshToken) {
+    return found.session.accessToken;
+  }
+
+  const clientId = process.env['SPOTIFY_CLIENT_ID']?.trim();
+  const clientSecret = process.env['SPOTIFY_CLIENT_SECRET']?.trim();
+  if (!clientId) return null;
+
+  try {
+    const headers: Record<string, string> = {
+      'Content-Type': 'application/x-www-form-urlencoded',
+      Accept: 'application/json',
+    };
+    const form = new URLSearchParams({
+      grant_type: 'refresh_token',
+      refresh_token: found.session.refreshToken,
+    });
+    if (clientSecret) {
+      headers['Authorization'] = `Basic ${Buffer.from(`${clientId}:${clientSecret}`).toString('base64')}`;
+    } else {
+      form.set('client_id', clientId);
+    }
+
+    const resp = await fetch(SPOTIFY_TOKEN_URL, {
+      method: 'POST',
+      headers,
+      body: form,
+    });
+    if (!resp.ok) return null;
+
+    const refreshed = (await resp.json()) as {
+      access_token?: string;
+      refresh_token?: string;
+      expires_in?: number;
+    };
+    if (!refreshed.access_token) return null;
+
+    saveSpotifySession(
+      found.sessionId,
+      {
+        accessToken: refreshed.access_token,
+        refreshToken: refreshed.refresh_token || found.session.refreshToken,
+        expiresInSeconds: refreshed.expires_in,
+      },
+      roomId,
+    );
+    return refreshed.access_token;
+  } catch {
+    return null;
+  }
+}
+
+app.get('/api/auth/url', (req, res) => {
+  const clientId = process.env['SPOTIFY_CLIENT_ID']?.trim();
+  if (!clientId) {
+    res.status(500).json({
+      error: 'SPOTIFY_CLIENT_ID no está configurado en Settings > Secrets.',
+    });
+    return;
+  }
+
+  const requestedRoom = getRoomIdParam(req);
+  let roomToLink: string | undefined;
+  if (requestedRoom) {
+    const room = getRoom(requestedRoom);
+    const providedKey =
+      typeof req.headers['x-driver-key'] === 'string' ? req.headers['x-driver-key'] : undefined;
+    const alreadyHasSession = Boolean(getSpotifySession(undefined, requestedRoom));
+    if (room && (!alreadyHasSession || verifyDriverKey(room, providedKey))) {
+      roomToLink = room.state.roomId;
+    }
+  }
+
+  const { state, nonce, codeChallenge } = createOAuthState(roomToLink);
+  res.cookie(STATE_COOKIE_NAME, nonce, {
+    ...STATE_COOKIE_BASE,
+    maxAge: 10 * 60 * 1000,
+  });
+
+  const params = new URLSearchParams({
+    client_id: clientId,
+    response_type: 'code',
+    redirect_uri: getRedirectUri('/auth/callback'),
+    scope: SPOTIFY_SCOPES,
+    state,
+    code_challenge_method: 'S256',
+    code_challenge: codeChallenge,
+  });
+
+  res.json({ url: `${SPOTIFY_AUTHORIZE_URL}?${params.toString()}` });
+});
+
+app.get(['/auth/callback', '/auth/callback/'], async (req, res) => {
+  const error = typeof req.query['error'] === 'string' ? req.query['error'] : undefined;
+  const code = typeof req.query['code'] === 'string' ? req.query['code'] : undefined;
+  const state = typeof req.query['state'] === 'string' ? req.query['state'] : undefined;
+  const stateNonce = req.cookies?.[STATE_COOKIE_NAME] as string | undefined;
+
+  res.clearCookie(STATE_COOKIE_NAME, STATE_COOKIE_BASE);
+
+  const pendingEntry = consumeOAuthState(state, stateNonce);
+  if (error || !code || !pendingEntry) {
+    res
+      .status(400)
+      .type('html')
+      .send(renderOAuthCallbackHtml(false, error || 'Estado OAuth inválido o expirado'));
+    return;
+  }
+
+  const clientId = process.env['SPOTIFY_CLIENT_ID']?.trim();
+  const clientSecret = process.env['SPOTIFY_CLIENT_SECRET']?.trim();
+  if (!clientId) {
+    res
+      .status(500)
+      .type('html')
+      .send(renderOAuthCallbackHtml(false, 'SPOTIFY_CLIENT_ID no está configurado'));
+    return;
+  }
+
+  try {
+    const headers: Record<string, string> = {
+      Accept: 'application/json',
+      'Content-Type': 'application/x-www-form-urlencoded',
+    };
+    const bodyParams = new URLSearchParams({
+      grant_type: 'authorization_code',
+      code,
+      redirect_uri: getRedirectUri('/auth/callback'),
+      code_verifier: pendingEntry.codeVerifier,
+    });
+    if (clientSecret) {
+      headers['Authorization'] = `Basic ${Buffer.from(`${clientId}:${clientSecret}`).toString('base64')}`;
+    } else {
+      bodyParams.set('client_id', clientId);
+    }
+
+    const tokenResp = await fetch(SPOTIFY_TOKEN_URL, {
+      method: 'POST',
+      headers,
+      body: bodyParams,
+    });
+
+    const tokenData = (await tokenResp.json()) as {
+      access_token?: string;
+      refresh_token?: string;
+      expires_in?: number;
+      error?: string;
+      error_description?: string;
+    };
+
+    if (!tokenResp.ok || !tokenData.access_token) {
+      throw new Error(tokenData.error_description || tokenData.error || 'Error al intercambiar token');
+    }
+
+    const sessionId = crypto.randomBytes(32).toString('hex');
+    saveSpotifySession(
+      sessionId,
+      {
+        accessToken: tokenData.access_token,
+        refreshToken: tokenData.refresh_token,
+        expiresInSeconds: tokenData.expires_in,
+      },
+      pendingEntry.roomId,
+    );
+
+    res.cookie(SESSION_COOKIE_NAME, sessionId, {
+      ...BASE_COOKIE_OPTIONS,
+      maxAge: 7 * 24 * 60 * 60 * 1000,
+    });
+    res.type('html').send(renderOAuthCallbackHtml(true));
+  } catch (err) {
+    console.error('Spotify OAuth callback error:', err);
+    res
+      .status(500)
+      .type('html')
+      .send(renderOAuthCallbackHtml(false, 'No se pudo completar el inicio de sesión con Spotify'));
+  }
+});
+
+app.get('/api/auth/status', (req, res) => {
+  const sid = req.cookies?.[SESSION_COOKIE_NAME] as string | undefined;
+  const roomId = getRoomIdParam(req);
+  const found = getSpotifySession(sid, roomId);
+  res.json({
+    connected: Boolean(found),
+    configured: Boolean(process.env['SPOTIFY_CLIENT_ID']?.trim()),
+  });
+});
+
+app.post('/api/auth/logout', (req, res) => {
+  if (!isAllowedRequestOrigin(req.headers.origin, getForwardedHost(req))) {
+    res.status(403).json({ error: 'Forbidden origin' });
+    return;
+  }
+  const sid = req.cookies?.[SESSION_COOKIE_NAME] as string | undefined;
+  const roomId = getRoomIdParam(req);
+  const room = roomId ? getRoom(roomId) : null;
+  const providedKey =
+    typeof req.headers['x-driver-key'] === 'string' ? req.headers['x-driver-key'] : undefined;
+  const canClearRoom = Boolean(room && verifyDriverKey(room, providedKey));
+
+  deleteSpotifySession(sid, canClearRoom ? roomId : undefined);
+  res.clearCookie(SESSION_COOKIE_NAME, BASE_COOKIE_OPTIONS);
+  res.json({ ok: true });
+});
+
+app.get('/api/spotify/now-playing', async (req, res) => {
+  const token = await getValidSpotifyAccessToken(req);
+  if (!token) {
+    res.json({
+      connected: false,
+      isPlaying: false,
+      hasActiveDevice: false,
+      deviceName: null,
+      title: null,
+      artist: null,
+      albumArt: null,
+      trackUri: null,
+    });
+    return;
+  }
+
+  try {
+    const resp = await fetch(`${SPOTIFY_API_BASE}/me/player`, {
+      headers: { Authorization: `Bearer ${token}` },
+    });
+
+    if (resp.status === 204) {
+      res.json({
+        connected: true,
+        isPlaying: false,
+        hasActiveDevice: false,
+        deviceName: null,
+        title: null,
+        artist: null,
+        albumArt: null,
+        trackUri: null,
+      });
+      return;
+    }
+
+    if (resp.status === 401) {
+      res.status(401).json({ error: 'Sesión de Spotify expirada. Vuelve a conectar.' });
+      return;
+    }
+
+    if (!resp.ok) {
+      res.status(resp.status).json({ error: 'No se pudo consultar Spotify' });
+      return;
+    }
+
+    const data = (await resp.json()) as {
+      is_playing?: boolean;
+      device?: { name?: string };
+      item?: {
+        name?: string;
+        uri?: string;
+        artists?: Array<{ name?: string }>;
+        album?: { images?: Array<{ url?: string }> };
+      };
+    };
+
+    const title = data.item?.name || null;
+    const artist =
+      data.item?.artists
+        ?.map((a) => a.name)
+        .filter(Boolean)
+        .join(', ') || null;
+    const albumArt = data.item?.album?.images?.[0]?.url || null;
+
+    res.json({
+      connected: true,
+      isPlaying: Boolean(data.is_playing),
+      hasActiveDevice: Boolean(data.device?.name || data.item),
+      deviceName: data.device?.name || null,
+      title,
+      artist,
+      albumArt,
+      trackUri: data.item?.uri || null,
+    });
+  } catch (err) {
+    console.error('Spotify now-playing error:', err);
+    res.status(500).json({ error: 'Error consultando la reproducción actual de Spotify' });
+  }
+});
+
+app.get('/api/spotify/search', async (req, res) => {
+  const token = await getValidSpotifyAccessToken(req);
+  if (!token) {
+    res.status(401).json({ error: 'Conecta tu cuenta de Spotify primero.' });
+    return;
+  }
+
+  const q = typeof req.query['q'] === 'string' ? req.query['q'].trim().slice(0, 120) : '';
+  if (q.length < 2) {
+    res.json({ tracks: [] });
+    return;
+  }
+
+  try {
+    const url = `${SPOTIFY_API_BASE}/search?${new URLSearchParams({
+      type: 'track',
+      limit: '12',
+      q,
+    }).toString()}`;
+    const resp = await fetch(url, {
+      headers: { Authorization: `Bearer ${token}` },
+    });
+
+    if (resp.status === 401) {
+      res.status(401).json({ error: 'Sesión de Spotify expirada. Vuelve a conectar.' });
+      return;
+    }
+    if (!resp.ok) {
+      res.status(resp.status).json({ error: 'No se pudieron buscar canciones en Spotify' });
+      return;
+    }
+
+    const data = (await resp.json()) as {
+      tracks?: {
+        items?: Array<{
+          id: string;
+          uri: string;
+          name: string;
+          duration_ms: number;
+          artists: Array<{ name: string }>;
+          album: { name: string; images: Array<{ url: string }> };
+        }>;
+      };
+    };
+
+    const tracks: SpotifyTrack[] = (data.tracks?.items || []).map((item) => ({
+      id: item.id,
+      uri: item.uri,
+      name: item.name,
+      artists: item.artists.map((a) => a.name).join(', '),
+      album: item.album?.name || '',
+      albumArt: item.album?.images?.[1]?.url || item.album?.images?.[0]?.url || null,
+      durationMs: item.duration_ms || 0,
+    }));
+
+    res.json({ tracks });
+  } catch (err) {
+    console.error('Spotify search error:', err);
+    res.status(500).json({ error: 'Error buscando canciones en Spotify' });
+  }
+});
+
+const SPOTIFY_TRACK_URI_RE = /^spotify:track:[A-Za-z0-9]{10,40}$/;
+
+function mapSpotifyPlaybackError(status: number): string {
+  if (status === 404) {
+    return 'No hay un dispositivo de Spotify activo. Abre Spotify en tu teléfono o tablet y reproduce una canción primero.';
+  }
+  if (status === 403) {
+    return 'Spotify requiere una cuenta Premium activa para controlar la reproducción.';
+  }
+  if (status === 401) {
+    return 'Tu sesión de Spotify expiró. Vuelve a conectar Spotify.';
+  }
+  return 'Spotify no pudo completar esta acción.';
+}
+
+app.post('/api/spotify/play', async (req, res) => {
+  if (!isAllowedRequestOrigin(req.headers.origin, getForwardedHost(req))) {
+    res.status(403).json({ error: 'Forbidden origin' });
+    return;
+  }
+  const token = await getValidSpotifyAccessToken(req);
+  if (!token) {
+    res.status(401).json({ error: 'Conecta Spotify primero para reproducir música.' });
+    return;
+  }
+
+  const body = (req.body as { trackUri?: string } | undefined) || {};
+  const trackUri = typeof body.trackUri === 'string' ? body.trackUri.trim() : '';
+  if (trackUri && !SPOTIFY_TRACK_URI_RE.test(trackUri)) {
+    res.status(400).json({ error: 'URI de canción inválido' });
+    return;
+  }
+
+  try {
+    const resp = await fetch(`${SPOTIFY_API_BASE}/me/player/play`, {
+      method: 'PUT',
+      headers: {
+        Authorization: `Bearer ${token}`,
+        ...(trackUri ? { 'Content-Type': 'application/json' } : {}),
+      },
+      body: trackUri ? JSON.stringify({ uris: [trackUri] }) : undefined,
+    });
+
+    if (resp.status === 204 || resp.ok) {
+      res.json({ ok: true });
+      return;
+    }
+
+    res.status(resp.status).json({ error: mapSpotifyPlaybackError(resp.status) });
+  } catch (err) {
+    console.error('Spotify play error:', err);
+    res.status(500).json({ error: 'Error al iniciar reproducción en Spotify' });
+  }
+});
+
+app.post('/api/spotify/pause', async (req, res) => {
+  if (!isAllowedRequestOrigin(req.headers.origin, getForwardedHost(req))) {
+    res.status(403).json({ error: 'Forbidden origin' });
+    return;
+  }
+  const token = await getValidSpotifyAccessToken(req);
+  if (!token) {
+    res.status(401).json({ error: 'Conecta Spotify primero para pausar la música.' });
+    return;
+  }
+
+  try {
+    const resp = await fetch(`${SPOTIFY_API_BASE}/me/player/pause`, {
+      method: 'PUT',
+      headers: { Authorization: `Bearer ${token}` },
+    });
+
+    if (resp.status === 204 || resp.ok) {
+      res.json({ ok: true });
+      return;
+    }
+
+    res.status(resp.status).json({ error: mapSpotifyPlaybackError(resp.status) });
+  } catch (err) {
+    console.error('Spotify pause error:', err);
+    res.status(500).json({ error: 'Error al pausar Spotify' });
+  }
+});
+
+app.post('/api/spotify/queue', async (req, res) => {
+  if (!isAllowedRequestOrigin(req.headers.origin, getForwardedHost(req))) {
+    res.status(403).json({ error: 'Forbidden origin' });
+    return;
+  }
+  const token = await getValidSpotifyAccessToken(req);
+  if (!token) {
+    res.status(401).json({ error: 'Conecta Spotify primero para agregar canciones.' });
+    return;
+  }
+
+  const body = (req.body as { trackUri?: string } | undefined) || {};
+  const trackUri = typeof body.trackUri === 'string' ? body.trackUri.trim() : '';
+  if (!SPOTIFY_TRACK_URI_RE.test(trackUri)) {
+    res.status(400).json({ error: 'URI de canción inválido' });
+    return;
+  }
+
+  try {
+    const resp = await fetch(
+      `${SPOTIFY_API_BASE}/me/player/queue?${new URLSearchParams({ uri: trackUri }).toString()}`,
+      {
+        method: 'POST',
+        headers: { Authorization: `Bearer ${token}` },
+      },
+    );
+
+    if (resp.status === 204 || resp.ok) {
+      res.json({ ok: true });
+      return;
+    }
+
+    res.status(resp.status).json({ error: mapSpotifyPlaybackError(resp.status) });
+  } catch (err) {
+    console.error('Spotify queue error:', err);
+    res.status(500).json({ error: 'Error al agregar la canción a la cola de Spotify' });
   }
 });
 
